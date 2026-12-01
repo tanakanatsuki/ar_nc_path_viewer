@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AprilTag G-code投影デモ</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+#view{position:fixed;inset:0;width:100vw;height:100vh;object-fit:cover}
+#status{position:fixed;top:8px;left:8px;right:8px;background:rgba(0,0,0,.6);padding:6px 8px;font-size:13px;border-radius:6px;white-space:pre-wrap}
+#panel{position:fixed;left:0;right:0;bottom:0;padding:10px;background:rgba(0,0,0,.65);font-size:14px}
+#panel button,#panel label{margin-right:10px}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="status">OpenCV.js 読込中...</div>
+<div id="panel">
+  <button id="btnCam">カメラ開始</button>
+  <label>G-code: <input type="file" id="fileGcode" accept=".nc,.gcode,.tap,.txt"></label>
+  <label><input type="checkbox" id="chkAxes" checked> 座標軸</label>
+  <label><input type="checkbox" id="chkTags" checked> タグ枠</label>
+</div>
+<video id="video" playsinline muted style="display:none"></video>
+<canvas id="work" style="display:none"></canvas>
+
+<script>
+// ===== 設定 (実物に合わせて変更) =====
+const CFG = {
+  TAG_SIZE_MM: 120,            // タグ外形(黒枠の外側) [mm]
+  HFOV_DEG: 70,                // カメラの水平画角 [deg] (要キャリブレーション)
+  TAG_LAYOUT: {                // 壁座標 [X, Y] mm。タグ中心。原点=ID0の中心, X=右, Y=上, Z=手前
+    0: [0, 0],
+    1: [1000, 0],
+    2: [0, 1000],
+    3: [1000, 1000]
+  },
+  CORNER_ROT: 0,               // 角の並びがずれる場合に 0〜3 で回転補正
+  PATH_ORIGIN_MM: [0, 0],      // G-code原点を壁のどこに置くか [mm]
+  PATH_LIFT_MM: 0,             // 壁からの浮かせ量 [mm]
+  DRAW_Z_MAX: 0.5,             // このZ以下の移動を描画(切削中とみなす)
+  VIDEO_W: 1920, VIDEO_H: 1080
+};
+
+const SAMPLE_GCODE = `G21 G90
+G0 X100 Y100
+G1 Z-1 F300
+G1 X400 Y100
+G1 X400 Y400
+G1 X100 Y400
+G1 X100 Y100
+G0 Z5
+G0 X600 Y200
+G1 Z-1
+G2 X600 Y200 I100 J0
+G0 Z5`;
+
+// ===== 状態 =====
+let cvReady = false, detector = null, K = null, pose = null;
+let gcodeSegs = [];
+const video = document.getElementById('video');
+const view = document.getElementById('view'), vctx = view.getContext('2d');
+const work = document.getElementById('work'), wctx = work.getContext('2d', { willReadFrequently: true });
+const statusEl = document.getElementById('status');
+const log = s => statusEl.textContent = s;
+
+// ===== OpenCV.js 初期化 =====
+function waitCv() {
+  const t = setInterval(() => {
+    if (window.cv && typeof cv.then === 'function' && !cv.getBuildInformation) {
+      clearInterval(t);
+      cv.then(c => { window.cv = c; setupCv(); });
+    } else if (window.cv && cv.getBuildInformation) {
+      clearInterval(t); setupCv();
+    }
+  }, 200);
+}
+function setupCv() {
+  try {
+    const dict = cv.getPredefinedDictionary(cv.DICT_APRILTAG_36h11);
+    const params = new cv.aruco_DetectorParameters();
+    const refine = new cv.aruco_RefineParameters(10, 3, true);
+    detector = new cv.aruco_ArucoDetector(dict, params, refine);
+    cvReady = true;
+    log('OpenCV OK。横向きにして「カメラ開始」を押してください');
+  } catch (e) {
+    log('ArUco API 初期化に失敗: ' + e.message + '\n(このOpenCV.jsビルドにarucoが無い可能性)');
+  }
+}
+
+// ===== カメラ =====
+document.getElementById('btnCam').onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: CFG.VIDEO_W }, height: { ideal: CFG.VIDEO_H } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    const W = video.videoWidth, H = video.videoHeight;
+    view.width = W; view.height = H; work.width = W; work.height = H;
+    const f = W / (2 * Math.tan(CFG.HFOV_DEG * Math.PI / 360));
+    K = { fx: f, fy: f, cx: W / 2, cy: H / 2, W, H };
+    requestAnimationFrame(loop);
+  } catch (e) {
+    log('カメラ起動失敗: ' + e.message);
+  }
+};
+
+// ===== G-code 読込 =====
+function arcPts(x0, y0, x1, y1, I, J, cw) {
+  const cx = x0 + I, cy = y0 + J;
+  const r = Math.hypot(x0 - cx, y0 - cy);
+  const a0 = Math.atan2(y0 - cy, x0 - cx), a1 = Math.atan2(y1 - cy, x1 - cx);
+  const full = Math.hypot(x1 - x0, y1 - y0) < 1e-6;
+  let sweep;
+  if (cw) { sweep = a1 - a0; if (sweep >= 0) sweep -= 2 * Math.PI; if (full) sweep = -2 * Math.PI; }
+  else    { sweep = a1 - a0; if (sweep <= 0) sweep += 2 * Math.PI; if (full) sweep = 2 * Math.PI; }
+  const n = Math.max(4, Math.ceil(Math.abs(sweep) * r / 3));
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const a = a0 + sweep * i / n;
+    out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+  }
+  return out;
+}
+function parseGcode(text) {
+  const segs = [];
+  let cur = null, x = 0, y = 0, z = 0, mode = 0, absolute = true, units = 1;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/\([^)]*\)|;.*$/g, '').toUpperCase();
+    const w = {};
+    const re = /([A-Z])\s*([-+]?(?:\d+\.?\d*|\.\d+))/g;
+    let m;
+    while ((m = re.exec(line))) w[m[1]] = parseFloat(m[2]);
+    if (w.G !== undefined) {
+      const g = w.G;
+      if (g === 20) units = 25.4;
+      else if (g === 21) units = 1;
+      else if (g === 90) absolute = true;
+      else if (g === 91) absolute = false;
+      else if (g === 0 || g === 1 || g === 2 || g === 3) mode = g;
+    }
+    const nx = w.X === undefined ? x : (absolute ? w.X * units : x + w.X * units);
+    const ny = w.Y === undefined ? y : (absolute ? w.Y * units : y + w.Y * units);
+    const nz = w.Z === undefined ? z : (absolute ? w.Z * units : z + w.Z * units);
+    const pts = (mode === 2 || mode === 3)
+      ? arcPts(x, y, nx, ny, (w.I || 0) * units, (w.J || 0) * units, mode === 2)
+      : [[x, y], [nx, ny]];
+    if (mode !== 0 && nz <= CFG.DRAW_Z_MAX) {
+      if (!cur) { cur = [[x, y]]; segs.push(cur); }
+      for (const p of pts.slice(1)) cur.push(p);
+    } else {
+      cur = null;
+    }
+    x = nx; y = ny; z = nz;
+  }
+  return segs;
+}
+gcodeSegs = parseGcode(SAMPLE_GCODE);
+document.getElementById('fileGcode').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  gcodeSegs = parseGcode(await f.text());
+  log(`G-code読込: ${gcodeSegs.length}本 / 点 ${gcodeSegs.reduce((a, s) => a + s.length, 0)}`);
+};
+
+// ===== 検出 =====
+function detect() {
+  const img = wctx.getImageData(0, 0, K.W, K.H);
+  const src = cv.matFromImageData(img);
+  const gray = new cv.Mat();
+  cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+  const corners = new cv.MatVector(), ids = new cv.Mat(), rejected = new cv.MatVector();
+  detector.detectMarkers(gray, corners, ids, rejected);
+  const out = [];
+  for (let i = 0; i < ids.rows; i++) {
+    const m = corners.get(i);
+    const c = Float32Array.from(m.data32F);
+    m.delete();
+    out.push({ id: ids.data32S[i], pts: [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]] });
+  }
+  src.delete(); gray.delete(); corners.delete(); ids.delete(); rejected.delete();
+  return out;
+}
+function polyArea(p) {
+  let a = 0;
+  for (let i = 0; i < p.length; i++) {
+    const q = p[(i + 1) % p.length];
+    a += p[i][0] * q[1] - q[0] * p[i][1];
+  }
+  return Math.abs(a) / 2;
+}
+
+// ===== 姿勢推定 (タグ単体 → 壁座標→カメラ) =====
+function tagPose(d) {
+  const pos = CFG.TAG_LAYOUT[d.id];
+  if (!pos) return null;
+  const h = CFG.TAG_SIZE_MM / 2;
+  const base = [[-h, h], [h, h], [h, -h], [-h, -h]];   // ArUco系の角順 (TL, TR, BR, BL)
+  const obj = [0, 1, 2, 3].map(i => { const p = base[(i + CFG.CORNER_ROT) % 4]; return [p[0], p[1], 0]; });
+  const objM = cv.matFromArray(4, 3, cv.CV_32F, obj.flat());
+  const imgM = cv.matFromArray(4, 2, cv.CV_32F, d.pts.flat());
+  const KM = cv.matFromArray(3, 3, cv.CV_64F, [K.fx, 0, K.cx, 0, K.fy, K.cy, 0, 0, 1]);
+  const D = cv.Mat.zeros(4, 1, cv.CV_64F);
+  const rvec = new cv.Mat(), tvec = new cv.Mat();
+  cv.solvePnP(objM, imgM, KM, D, rvec, tvec, false, cv.SOLVEPNP_IPPE_SQUARE);
+  const Rm = new cv.Mat();
+  cv.Rodrigues(rvec, Rm);
+  const R = Array.from(Rm.data64F), t = Array.from(tvec.data64F);
+  [objM, imgM, KM, D, rvec, tvec, Rm].forEach(m => m.delete());
+  // タグ座標系は壁座標と軸が揃っているので P_tag = P_wall - c
+  // よって壁→カメラの並進は t - R*c
+  const [cx, cy] = pos;
+  const tw = [
+    t[0] - (R[0] * cx + R[1] * cy),
+    t[1] - (R[3] * cx + R[4] * cy),
+    t[2] - (R[6] * cx + R[7] * cy)
+  ];
+  return { id: d.id, R, t: tw, area: polyArea(d.pts) };
+}
+function pickPose(dets) {
+  let best = null;
+  for (const d of dets) {
+    const p = tagPose(d);
+    if (p && (!best || p.area > best.area)) best = p;   // 最も大きく見えるタグを採用
+  }
+  return best;
+}
+
+// ===== 投影 =====
+function project(P) {
+  const R = pose.R, t = pose.t;
+  const X = R[0] * P[0] + R[1] * P[1] + R[2] * P[2] + t[0];
+  const Y = R[3] * P[0] + R[4] * P[1] + R[5] * P[2] + t[1];
+  const Z = R[6] * P[0] + R[7] * P[1] + R[8] * P[2] + t[2];
+  if (Z <= 1) return null;
+  return [K.fx * X / Z + K.cx, K.fy * Y / Z + K.cy];
+}
+function drawLine3(ctx, a, b, color) {
+  const p = project(a), q = project(b);
+  if (!p || !q) return;
+  ctx.strokeStyle = color;
+  ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+}
+
+// ===== メインループ =====
+function loop() {
+  requestAnimationFrame(loop);
+  if (!cvReady || !K || video.readyState < 2) return;
+  wctx.drawImage(video, 0, 0, K.W, K.H);
+  const dets = detect();
+  pose = pickPose(dets);
+
+  vctx.drawImage(video, 0, 0, K.W, K.H);
+  const ctx = vctx;
+  ctx.lineCap = 'round';
+  const lw = Math.max(3, K.W / 400);
+
+  if (document.getElementById('chkTags').checked) {
+    ctx.lineWidth = lw; ctx.font = `bold ${Math.round(K.W / 50)}px sans-serif`;
+    for (const d of dets) {
+      ctx.strokeStyle = '#0f0';
+      ctx.beginPath();
+      d.pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+      ctx.closePath(); ctx.stroke();
+      ctx.fillStyle = '#0f0';
+      ctx.fillText('ID ' + d.id, d.pts[0][0], d.pts[0][1] - 8);
+    }
+  }
+
+  if (!pose) {
+    log(`タグ未検出 (検出 ${dets.length} 枚)`);
+    return;
+  }
+
+  if (document.getElementById('chkAxes').checked) {
+    ctx.lineWidth = lw;
+    drawLine3(ctx, [0, 0, 0], [300, 0, 0], '#f33');     // X: 赤
+    drawLine3(ctx, [0, 0, 0], [0, 300, 0], '#3f3');     // Y: 緑
+    drawLine3(ctx, [0, 0, 0], [0, 0, 300], '#39f');     // Z: 青
+  }
+
+  const [ox, oy] = CFG.PATH_ORIGIN_MM;
+  ctx.lineWidth = lw; ctx.strokeStyle = '#ff3df0';
+  for (const seg of gcodeSegs) {
+    ctx.beginPath();
+    let moved = false;
+    for (const p of seg) {
+      const q = project([ox + p[0], oy + p[1], CFG.PATH_LIFT_MM]);
+      if (!q) { moved = false; continue; }
+      if (!moved) { ctx.moveTo(q[0], q[1]); moved = true; }
+      else ctx.lineTo(q[0], q[1]);
+    }
+    ctx.stroke();
+  }
+
+  log(`検出ID: ${dets.map(d => d.id).join(', ')}\n使用タグ: ID ${pose.id}  |  経路 ${gcodeSegs.length} 本`);
+}
+
+// 起動
+window.addEventListener('load', waitCv);
+</script>
+<script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js/dist/opencv.js"></script>
+</body>
+</html>
