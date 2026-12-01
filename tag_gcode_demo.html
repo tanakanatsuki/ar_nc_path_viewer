@@ -247,7 +247,18 @@ function drawLine3(ctx, a, b, color) {
 // ===== メインループ =====
 function loop() {
   requestAnimationFrame(loop);
-  if (!cvReady || !K || video.readyState < 2) return;
+  if (!K || video.readyState < 2) return;
+
+  // 1. まず映像を必ず描画する(タグ不要)
+  vctx.drawImage(video, 0, 0, K.W, K.H);
+
+  // 2. OpenCVが未準備なら、映像だけ表示して終了
+  if (!cvReady) {
+    log('映像のみ表示中(OpenCV未準備)');
+    return;
+  }
+
+  // 3. 検出用の画像を作る
   wctx.drawImage(video, 0, 0, K.W, K.H);
   const dets = detect();
   pose = pickPose(dets);
