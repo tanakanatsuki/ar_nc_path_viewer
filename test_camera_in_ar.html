@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>camera-access テスト</title>
+<style>
+html,body{margin:0;background:#222;color:#fff;font:16px sans-serif}
+#btn{font-size:20px;padding:16px 20px;margin:20px}
+#log{white-space:pre-wrap;padding:0 20px;line-height:1.6}
+</style>
+</head>
+<body>
+<button id="btn">テスト開始(ARに入ります)</button>
+<div id="log">未実行</div>
+<script>
+const logEl = document.getElementById('log');
+const results = [];
+const add = s => { results.push(s); logEl.textContent = results.join('\n'); };
+
+let gl = null;
+let color = [0, 0, 0, 0];   // AR中の背景色で結果を示す
+
+document.getElementById('btn').onclick = async () => {
+  results.length = 0;
+  add('1) immersive-ar + camera-access を要求...');
+  if (!navigator.xr) { add('NG: navigator.xr がありません'); return; }
+
+  let session;
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local-floor', 'camera-access']
+    });
+  } catch (e) {
+    add('NG: セッション作成に失敗 → ' + e.name + ': ' + e.message);
+    return;
+  }
+  add('OK: セッション作成');
+
+  const canvas = document.createElement('canvas');
+  gl = canvas.getContext('webgl', { xrCompatible: true, alpha: true });
+  if (gl.makeXRCompatible) await gl.makeXRCompatible();
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+  const refSpace = await session.requestReferenceSpace('local-floor');
+
+  session.addEventListener('end', () => {
+    add('セッション終了。上の結果を確認してください');
+  });
+
+  let camChecked = false;
+  session.requestAnimationFrame(function onFrame(t, frame) {
+    const pose = frame.getViewerPose(refSpace);
+    if (!camChecked && pose) {
+      camChecked = true;
+      const cam = pose.views[0].camera;
+      if (cam) {
+        add(`OK: camera-access 有効 (${cam.width}x${cam.height})`);
+        color = [0, 0.8, 0, 0.35];          // 緑: camera-access OK
+      } else {
+        add('NG: view.camera が null(camera-access が無効)');
+        color = [0.9, 0, 0, 0.35];          // 赤: camera-access NG
+      }
+      testUserMedia();
+    }
+    const layer = session.renderState.baseLayer;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.clearColor(...color);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    session.requestAnimationFrame(onFrame);
+  });
+};
+
+// AR中に getUserMedia が使えるかを試す
+async function testUserMedia() {
+  add('2) AR中に getUserMedia を試す...');
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: true });
+    add('OK: AR中に getUserMedia 成功');
+    color = [0.9, 0.9, 0, 0.35];            // 黄: getUserMedia OK
+    s.getTracks().forEach(t => t.stop());
+  } catch (e) {
+    add('NG: AR中に getUserMedia 失敗 → ' + e.name + ': ' + e.message);
+    color = [0.9, 0, 0.9, 0.35];            // マゼンタ: getUserMedia NG
+  }
+}
+</script>
+</body>
+</html>
