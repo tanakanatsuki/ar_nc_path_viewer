@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quest AR 経路表示(手動合わせ)</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:transparent}
+#msg{position:fixed;top:10px;left:10px;right:10px;color:#fff;background:rgba(0,0,0,.6);padding:8px;font:15px sans-serif;border-radius:6px;z-index:2;white-space:pre-wrap}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="msg">起動中...</div>
+<script type="module">
+import * as THREE from 'three';
+import { ARButton } from 'three/addons/webxr/ARButton.js';
+
+// ===== 設定 =====
+const GCODE_URL = 'path.nc';          // 同じフォルダに置いたG-codeファイル(無ければサンプル)
+const SAMPLE = `G21 G90
+G0 X100 Y100
+G1 Z-1
+G1 X400 Y100
+G1 X400 Y400
+G1 X100 Y400
+G1 X100 Y100
+G0 Z5`;
+const STEPS = [
+  '① 原点を指す(ID0の角)',
+  '② X方向の点を指す(ID1の中心)',
+  '③ Y方向の点を指す(ID2の中心)'
+];
+
+// ===== G-code の簡易読込 (G0/G1 の直線のみ。mm前提、絶対座標) =====
+function parseSimple(text) {
+  const segs = [];
+  let cur = null, x = 0, y = 0, z = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    const l = raw.toUpperCase().replace(/;.*$/, '');
+    const g = /G(\d+)/.exec(l);
+    const gc = g ? +g[1] : null;
+    const num = c => { const m = new RegExp(c + '([-+]?[\\d.]+)').exec(l); return m ? parseFloat(m[1]) : null; };
+    const nx = num('X'), ny = num('Y'), nz = num('Z');
+    const px = x, py = y;
+    if (nx !== null) x = nx;
+    if (ny !== null) y = ny;
+    if (nz !== null) z = nz;
+    const moved = nx !== null || ny !== null;
+    if (gc === 0 || z > 0.5) { cur = null; continue; }   // 早送り or ペンアップ
+    if (gc === 1 && moved) {
+      if (!cur) { cur = [[px, py]]; segs.push(cur); }
+      cur.push([x, y]);
+    }
+  }
+  return segs;
+}
+
+// ===== Three.js / WebXR 初期化 =====
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x000000, 0);          // 透明背景(パススルーを見せる)
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(ARButton.createButton(renderer, { optionalFeatures: ['local-floor'] }));
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera();
+
+// 経路の親グループ。ここに位置合わせの変換を入れる(単位: m)
+const pathGroup = new THREE.Group();
+pathGroup.position.set(0, 1.2, -1.2);         // 位置合わせ前のプレビュー位置
+scene.add(pathGroup);
+
+const pickMarks = new THREE.Group();
+scene.add(pickMarks);
+const cursor = new THREE.Mesh(
+  new THREE.SphereGeometry(0.015),
+  new THREE.MeshBasicMaterial({ color: 0xffff00 })
+);
+scene.add(cursor);
+
+// ===== 経路の生成 (mm → m に変換) =====
+async function loadPath() {
+  let text = SAMPLE;
+  try {
+    const r = await fetch(GCODE_URL);
+    if (r.ok) text = await r.text();
+  } catch (e) { /* サンプルを使う */ }
+  const segs = parseSimple(text);
+  for (const s of segs) {
+    const pts = s.map(([x, y]) => new THREE.Vector3(x * 0.001, y * 0.001, 0));
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    pathGroup.add(new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xff3df0 })));
+  }
+}
+await loadPath();
+
+// ===== 位置合わせ =====
+const picks = [];
+let aligned = false;
+const msgEl = document.getElementById('msg');
+const showMsg = () => {
+  msgEl.textContent = aligned
+    ? '位置合わせ済み。トリガーでやり直し'
+    : STEPS[picks.length] + '\nコントローラーで指してトリガー';
+};
+
+// 3点 P0(原点), P1(X方向), P2(Y方向側) から座標系を作る
+function applyFrame(P0, P1, P2) {
+  const X = new THREE.Vector3().subVectors(P1, P0).normalize();
+  const v = new THREE.Vector3().subVectors(P2, P0);
+  const Z = new THREE.Vector3().crossVectors(X, v).normalize();   // 壁の法線
+  const Y = new THREE.Vector3().crossVectors(Z, X).normalize();   // 壁の上方向
+  const m = new THREE.Matrix4().makeBasis(X, Y, Z);
+  m.setPosition(P0);
+  pathGroup.matrixAutoUpdate = false;
+  pathGroup.matrix.copy(m);
+  pathGroup.updateMatrixWorld(true);
+}
+function resetAlign() {
+  picks.length = 0;
+  aligned = false;
+  pickMarks.clear();
+  pathGroup.matrixAutoUpdate = true;
+  pathGroup.position.set(0, 1.2, -1.2);
+  pathGroup.quaternion.identity();
+  pathGroup.scale.set(1, 1, 1);
+  showMsg();
+}
+
+const controller = renderer.xr.getController(0);
+scene.add(controller);
+controller.addEventListener('select', () => {
+  if (aligned) { resetAlign(); return; }
+  const p = new THREE.Vector3();
+  controller.getWorldPosition(p);
+  picks.push(p);
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(0.01), new THREE.MeshBasicMaterial({ color: 0x00ffff }));
+  dot.position.copy(p);
+  pickMarks.add(dot);
+  if (picks.length === 3) {
+    applyFrame(picks[0], picks[1], picks[2]);
+    aligned = true;
+  }
+  showMsg();
+});
+
+showMsg();
+renderer.setAnimationLoop(() => {
+  if (!aligned) {
+    controller.getWorldPosition(cursor.position);
+    cursor.visible = true;
+  } else {
+    cursor.visible = false;
+  }
+  renderer.render(scene, camera);
+});
+
+window.addEventListener('resize', () => {
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
