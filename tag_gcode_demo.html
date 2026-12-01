@@ -27,7 +27,7 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,
 <script>
 // ===== 設定 (実物に合わせて変更) =====
 const CFG = {
-  TAG_SIZE_MM: 96,            // タグ外形(黒枠の外側) [mm]
+  TAG_SIZE_MM: 96,             // タグ外形(黒枠の外側) [mm] ※印刷した実寸に合わせる
   HFOV_DEG: 70,                // カメラの水平画角 [deg] (要キャリブレーション)
   TAG_LAYOUT: {                // 壁座標 [X, Y] mm。タグ中心。原点=ID0の中心, X=右, Y=上, Z=手前
     0: [0, 0],
@@ -39,6 +39,7 @@ const CFG = {
   PATH_ORIGIN_MM: [0, 0],      // G-code原点を壁のどこに置くか [mm]
   PATH_LIFT_MM: 0,             // 壁からの浮かせ量 [mm]
   DRAW_Z_MAX: 0.5,             // このZ以下の移動を描画(切削中とみなす)
+  HOLD_MS: 500,                // タグを見失っても、この時間は前回の投影を保持
   VIDEO_W: 1920, VIDEO_H: 1080
 };
 
@@ -58,6 +59,7 @@ G0 Z5`;
 // ===== 状態 =====
 let cvReady = false, detector = null, K = null, pose = null;
 let gcodeSegs = [];
+let lastSeen = 0;
 const video = document.getElementById('video');
 const view = document.getElementById('view'), vctx = view.getContext('2d');
 const work = document.getElementById('work'), wctx = work.getContext('2d', { willReadFrequently: true });
@@ -170,17 +172,22 @@ function detect() {
   const img = wctx.getImageData(0, 0, K.W, K.H);
   const src = cv.matFromImageData(img);
   const gray = new cv.Mat();
-  cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
   const corners = new cv.MatVector(), ids = new cv.Mat(), rejected = new cv.MatVector();
-  detector.detectMarkers(gray, corners, ids, rejected);
   const out = [];
-  for (let i = 0; i < ids.rows; i++) {
-    const m = corners.get(i);
-    const c = Float32Array.from(m.data32F);
-    m.delete();
-    out.push({ id: ids.data32S[i], pts: [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]] });
+  try {
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    detector.detectMarkers(gray, corners, ids, rejected);
+    const idArr = ids.data32S ? Array.from(ids.data32S) : [];
+    const n = Math.min(corners.size(), idArr.length);
+    for (let i = 0; i < n; i++) {
+      const m = corners.get(i);
+      const c = Float32Array.from(m.data32F);
+      m.delete();
+      out.push({ id: idArr[i], pts: [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]] });
+    }
+  } finally {
+    src.delete(); gray.delete(); corners.delete(); ids.delete(); rejected.delete();
   }
-  src.delete(); gray.delete(); corners.delete(); ids.delete(); rejected.delete();
   return out;
 }
 function polyArea(p) {
@@ -204,11 +211,16 @@ function tagPose(d) {
   const KM = cv.matFromArray(3, 3, cv.CV_64F, [K.fx, 0, K.cx, 0, K.fy, K.cy, 0, 0, 1]);
   const D = cv.Mat.zeros(4, 1, cv.CV_64F);
   const rvec = new cv.Mat(), tvec = new cv.Mat();
-  cv.solvePnP(objM, imgM, KM, D, rvec, tvec, false, cv.SOLVEPNP_IPPE_SQUARE);
   const Rm = new cv.Mat();
-  cv.Rodrigues(rvec, Rm);
-  const R = Array.from(Rm.data64F), t = Array.from(tvec.data64F);
-  [objM, imgM, KM, D, rvec, tvec, Rm].forEach(m => m.delete());
+  let R, t;
+  try {
+    cv.solvePnP(objM, imgM, KM, D, rvec, tvec, false, cv.SOLVEPNP_IPPE_SQUARE);
+    cv.Rodrigues(rvec, Rm);
+    R = Array.from(Rm.data64F);
+    t = Array.from(tvec.data64F);
+  } finally {
+    [objM, imgM, KM, D, rvec, tvec, Rm].forEach(m => m.delete());
+  }
   // タグ座標系は壁座標と軸が揃っているので P_tag = P_wall - c
   // よって壁→カメラの並進は t - R*c
   const [cx, cy] = pos;
@@ -249,21 +261,19 @@ function loop() {
   requestAnimationFrame(loop);
   if (!K || video.readyState < 2) return;
 
-  // 1. まず映像を必ず描画する(タグ不要)
-  vctx.drawImage(video, 0, 0, K.W, K.H);
+  vctx.drawImage(video, 0, 0, K.W, K.H);          // 映像は毎フレーム描画(タグ不要)
+  if (!cvReady) { log('映像のみ表示中(OpenCV未準備)'); return; }
 
-  // 2. OpenCVが未準備なら、映像だけ表示して終了
-  if (!cvReady) {
-    log('映像のみ表示中(OpenCV未準備)');
-    return;
-  }
-
-  // 3. 検出用の画像を作る
   wctx.drawImage(video, 0, 0, K.W, K.H);
-  const dets = detect();
-  pose = pickPose(dets);
+  let dets = [];
+  try { dets = detect(); } catch (e) { console.error(e); }
 
-  vctx.drawImage(video, 0, 0, K.W, K.H);
+  const now = performance.now();
+  const p = pickPose(dets);
+  if (p) { pose = p; lastSeen = now; }
+  else if (now - lastSeen > CFG.HOLD_MS) pose = null;   // 見失って一定時間経過で停止
+  const held = !p && pose !== null;
+
   const ctx = vctx;
   ctx.lineCap = 'round';
   const lw = Math.max(3, K.W / 400);
@@ -273,7 +283,7 @@ function loop() {
     for (const d of dets) {
       ctx.strokeStyle = '#0f0';
       ctx.beginPath();
-      d.pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+      d.pts.forEach((pt, i) => i ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]));
       ctx.closePath(); ctx.stroke();
       ctx.fillStyle = '#0f0';
       ctx.fillText('ID ' + d.id, d.pts[0][0], d.pts[0][1] - 8);
@@ -297,8 +307,8 @@ function loop() {
   for (const seg of gcodeSegs) {
     ctx.beginPath();
     let moved = false;
-    for (const p of seg) {
-      const q = project([ox + p[0], oy + p[1], CFG.PATH_LIFT_MM]);
+    for (const pt of seg) {
+      const q = project([ox + pt[0], oy + pt[1], CFG.PATH_LIFT_MM]);
       if (!q) { moved = false; continue; }
       if (!moved) { ctx.moveTo(q[0], q[1]); moved = true; }
       else ctx.lineTo(q[0], q[1]);
@@ -306,7 +316,7 @@ function loop() {
     ctx.stroke();
   }
 
-  log(`検出ID: ${dets.map(d => d.id).join(', ')}\n使用タグ: ID ${pose.id}  |  経路 ${gcodeSegs.length} 本`);
+  log(`検出ID: ${dets.map(d => d.id).join(', ')}\n使用タグ: ID ${pose.id}${held ? ' (保持中)' : ''}  |  経路 ${gcodeSegs.length} 本`);
 }
 
 // 起動
