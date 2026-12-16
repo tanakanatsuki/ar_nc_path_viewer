@@ -217,6 +217,13 @@ function setupCv() {
 }
 
 // ===== カメラ =====
+// 画角 HFOV は「長辺方向」の画角として扱う。縦持ち(1080×1920)でも長辺基準で焦点距離を求める
+function setupK() {
+  const W = video.videoWidth, H = video.videoHeight;
+  view.width = W; view.height = H; work.width = W; work.height = H;
+  const f = Math.max(W, H) / (2 * Math.tan(CFG.HFOV_DEG * Math.PI / 360));
+  K = { fx: f, fy: f, cx: W / 2, cy: H / 2, W, H };
+}
 document.getElementById('btnCam').onclick = async () => {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -225,10 +232,7 @@ document.getElementById('btnCam').onclick = async () => {
     });
     video.srcObject = stream;
     await video.play();
-    const W = video.videoWidth, H = video.videoHeight;
-    view.width = W; view.height = H; work.width = W; work.height = H;
-    const f = W / (2 * Math.tan(CFG.HFOV_DEG * Math.PI / 360));
-    K = { fx: f, fy: f, cx: W / 2, cy: H / 2, W, H };
+    setupK();
     requestAnimationFrame(loop);
   } catch (e) {
     log('カメラ起動失敗: ' + e.message);
@@ -417,6 +421,8 @@ function estimatePose(dets) {
 }
 function finish(p, known) {
   p.ids = known.map(d => d.id);
+  // タグごとの再投影誤差 (大きい順)。位置がずれているタグの特定用
+  p.tagErr = known.map(d => ({ id: d.id, e: reprojErr(p, [d]) })).sort((a, b) => b.e - a.e);
   return p;
 }
 
@@ -544,6 +550,7 @@ function drawBoardCube(ctx, x0, y0, zt, lw) {
 function loop() {
   requestAnimationFrame(loop);
   if (!K || video.readyState < 2) return;
+  if (video.videoWidth !== K.W || video.videoHeight !== K.H) setupK();   // 縦横の切替に追従
 
   vctx.drawImage(video, 0, 0, K.W, K.H);
   if (!cvReady) { log('映像のみ表示中(OpenCV未準備)'); return; }
@@ -606,6 +613,8 @@ function loop() {
   log(`使用タグ: ${pose.ids.join(', ')} (${pose.ids.length}枚, ${pose.mode})${held ? ' 保持中' : ''}\n` +
       `再投影誤差 ${Number.isFinite(pose.err) ? pose.err.toFixed(2) : '-'} px  |  経路 ${gcodeSegs.length} 本\n` +
       `工具 φ${CFG.TOOL_DIA_MM}  |  G54 X${CFG.WORK_OFS_MM[0]} Y${CFG.WORK_OFS_MM[1]} Z${CFG.WORK_OFS_MM[2]}  |  合板厚み ${CFG.BOARD_T_MM} mm\n` +
+      `タグ別誤差: ${(pose.tagErr || []).slice(0, 4).map(t => `ID${t.id} ${t.e.toFixed(1)}`).join(' / ')} px\n` +
+      `画角 ${CFG.HFOV_DEG}° (長辺)  映像 ${K.W}×${K.H}  f=${K.fx.toFixed(0)}px\n` +
       `原点(カメラ基準) X ${pose.t[0].toFixed(0)} / Y ${pose.t[1].toFixed(0)} / Z ${pose.t[2].toFixed(0)} mm`);
 }
 
