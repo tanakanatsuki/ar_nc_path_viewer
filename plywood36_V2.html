@@ -11,6 +11,9 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,
 #args,#status{background:rgba(0,0,0,.6);padding:6px 8px;font-size:13px;border-radius:6px;white-space:pre-wrap}
 #args{color:#ffd54a}
 #args .err{color:#ff6b6b}
+#hud.hide-dbg #args,#hud.hide-dbg #status{display:none}
+#warn{background:rgba(200,0,0,.85);color:#fff;font-weight:bold;padding:6px 8px;font-size:14px;border-radius:6px;white-space:pre-wrap}
+#warn:empty{display:none}
 #panel{position:fixed;left:0;right:0;bottom:0;padding:8px 10px;background:rgba(0,0,0,.65);font-size:14px}
 #panel button,#panel label{margin-right:10px;white-space:nowrap}
 #panel .row{margin-top:6px}
@@ -20,7 +23,8 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,
 </head>
 <body>
 <canvas id="view"></canvas>
-<div id="hud">
+<div id="hud" class="hide-dbg">
+  <div id="warn"></div>
   <div id="args"></div>
   <div id="status">OpenCV.js 読込中...</div>
 </div>
@@ -30,6 +34,7 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,
   <label><input type="checkbox" id="chkAxes" checked> 座標軸</label>
   <label><input type="checkbox" id="chkTags" checked> タグ枠</label>
   <button id="btnBoard">合板: 表示中</button>
+  <button id="btnDbg">デバッグ: 非表示</button>
   <div class="row">
     <label>工具径 <select id="selTool"><option value="6">φ6</option><option value="12">φ12</option></select></label>
     <label>G54 X <input id="inWX" class="num" type="number" step="1"></label>
@@ -159,6 +164,11 @@ function addArgsLine(text, isErr) {
 
 // ===== 操作パネル (工具径 / G54 XYZ / 厚み / 合板表示) =====
 let showBoard = true;
+// 引数・デバッグ表示の切替 (デフォルト非表示。向き違いの警告は常に表示)
+document.getElementById('btnDbg').addEventListener('click', e => {
+  const hidden = document.getElementById('hud').classList.toggle('hide-dbg');
+  e.target.textContent = hidden ? 'デバッグ: 非表示' : 'デバッグ: 表示中';
+});
 (() => {
   const sel = document.getElementById('selTool');
   const inBT = document.getElementById('inBT');
@@ -202,6 +212,7 @@ const video = document.getElementById('video');
 const view = document.getElementById('view'), vctx = view.getContext('2d');
 const work = document.getElementById('work'), wctx = work.getContext('2d', { willReadFrequently: true });
 const statusEl = document.getElementById('status');
+const warnEl = document.getElementById('warn');
 const log = s => statusEl.textContent = s;
 
 // ===== OpenCV.js 初期化 =====
@@ -397,10 +408,49 @@ function tagPose(d) {
   return { R, t: tw, rvec: rv };
 }
 
+// ===== タグの向きチェック =====
+// 各タグを単独で解いた向きを比べ、多数派より面内で回っているタグを「向き違い」とする
+const ORIENT_TOL_DEG = 30;
+let orientBad = new Map();   // id -> ずれ角 (90 / -90 / 180)
+// Ra^T · Rb の面内 (タグ法線まわり) の回転角 [deg]。正 = 表から見て反時計回り
+function zRotDeg(Ra, Rb) {
+  const m00 = Ra[0] * Rb[0] + Ra[3] * Rb[3] + Ra[6] * Rb[6];
+  const m10 = Ra[1] * Rb[0] + Ra[4] * Rb[3] + Ra[7] * Rb[6];
+  return Math.atan2(m10, m00) * 180 / Math.PI;
+}
+function checkOrientation(known) {
+  const none = { good: known, bad: new Map() };
+  if (known.length < 3) return none;            // 2枚以下は多数決できない
+  const singles = known.map(d => ({ d, R: tagPose(d).R }));
+  let ref = null, bestCnt = 0;
+  for (const a of singles) {
+    let c = 0;
+    for (const b of singles) if (Math.abs(zRotDeg(a.R, b.R)) < ORIENT_TOL_DEG) c++;
+    if (c > bestCnt) { bestCnt = c; ref = a.R; }
+  }
+  if (bestCnt < 2 || bestCnt * 2 <= singles.length) return none;   // はっきりした多数派がない
+  const good = [], bad = new Map();
+  for (const s of singles) {
+    const a = zRotDeg(ref, s.R);
+    if (Math.abs(a) < ORIENT_TOL_DEG) good.push(s.d);
+    else bad.set(s.d.id, Math.round(a / 90) * 90);
+  }
+  return { good, bad };
+}
+function orientAdvice(a) {
+  if (Math.abs(a) >= 180) return '180°回して貼り直し';
+  return a > 0 ? '表から見て時計回りに90°回して貼り直し' : '表から見て反時計回りに90°回して貼り直し';
+}
+
 // 見えている全タグの隅を使って姿勢を最適化 (基線が長くなり精度が上がる)
+// 向き違いのタグは計算から除外する
 function estimatePose(dets) {
-  const known = dets.filter(d => CFG.TAG_LAYOUT[d.id]);
-  if (!known.length) return null;
+  orientBad = new Map();
+  const all = dets.filter(d => CFG.TAG_LAYOUT[d.id]);
+  if (!all.length) return null;
+  const chk = checkOrientation(all);
+  orientBad = chk.bad;
+  const known = chk.good.slice();
   known.sort((a, b) => polyArea(b.pts) - polyArea(a.pts));
   const init = tagPose(known[0]);
   init.mode = '単タグ';
@@ -578,6 +628,13 @@ function loop() {
   else if (now - lastSeen > CFG.HOLD_MS) pose = null;
   const held = !p && pose !== null;
 
+  // 向き違いの警告 (デバッグ表示に関係なく常に表示)
+  const warnText = orientBad.size
+    ? '⚠ タグの向き違い (計算から除外中)\n' +
+      [...orientBad].map(([id, a]) => `ID${id}: ${orientAdvice(a)}`).join('\n')
+    : '';
+  if (warnEl.textContent !== warnText) warnEl.textContent = warnText;
+
   const ctx = vctx;
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   const lw = Math.max(3, K.W / 400);
@@ -586,12 +643,15 @@ function loop() {
     ctx.lineWidth = lw; ctx.font = `bold ${Math.round(K.W / 50)}px sans-serif`;
     for (const d of dets) {
       const ok = !!CFG.TAG_LAYOUT[d.id];
-      ctx.strokeStyle = ok ? '#0f0' : '#f80';
+      const badA = orientBad.get(d.id);
+      ctx.strokeStyle = !ok ? '#f80' : (badA !== undefined ? '#f22' : '#0f0');
+      ctx.lineWidth = badA !== undefined ? lw * 2 : lw;
       ctx.beginPath();
       d.pts.forEach((pt, i) => i ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]));
       ctx.closePath(); ctx.stroke();
       ctx.fillStyle = ctx.strokeStyle;
-      ctx.fillText('ID ' + d.id + (ok ? '' : ' (対象外)'), d.pts[0][0], d.pts[0][1] - 8);
+      const note = !ok ? ' (対象外)' : (badA !== undefined ? ` 向き違い ${Math.abs(badA)}°` : '');
+      ctx.fillText('ID ' + d.id + note, d.pts[0][0], d.pts[0][1] - 8);
     }
   }
 
