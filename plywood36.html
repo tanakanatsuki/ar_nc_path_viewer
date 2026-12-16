@@ -11,8 +11,11 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,
 #args,#status{background:rgba(0,0,0,.6);padding:6px 8px;font-size:13px;border-radius:6px;white-space:pre-wrap}
 #args{color:#ffd54a}
 #args .err{color:#ff6b6b}
-#panel{position:fixed;left:0;right:0;bottom:0;padding:10px;background:rgba(0,0,0,.65);font-size:14px}
-#panel button,#panel label{margin-right:10px}
+#panel{position:fixed;left:0;right:0;bottom:0;padding:8px 10px;background:rgba(0,0,0,.65);font-size:14px}
+#panel button,#panel label{margin-right:10px;white-space:nowrap}
+#panel .row{margin-top:6px}
+#panel .num{width:4.5em;font-size:14px}
+#panel select{font-size:14px}
 </style>
 </head>
 <body>
@@ -27,13 +30,22 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,
   <label><input type="checkbox" id="chkAxes" checked> 座標軸</label>
   <label><input type="checkbox" id="chkTags" checked> タグ枠</label>
   <label><input type="checkbox" id="chkBoard" checked> 合板外形</label>
+  <div class="row">
+    <label>工具径 <select id="selTool"><option value="6">φ6</option><option value="12">φ12</option></select></label>
+    <label>合板高さ <input id="inBZ" class="num" type="number" step="1"> mm</label>
+    <label>G54 X <input id="inWX" class="num" type="number" step="1"></label>
+    <label>Y <input id="inWY" class="num" type="number" step="1"></label>
+    <label>Z <input id="inWZ" class="num" type="number" step="1"> mm</label>
+  </div>
 </div>
 <video id="video" playsinline muted style="display:none"></video>
 <canvas id="work" style="display:none"></canvas>
 
 <script>
 // ===== 36合板(1820×910)専用の配置 =====
-// 原点 = 合板の左下角, X = 右, Y = 上, Z = 手前 (単位 mm)
+// テーブル座標: タグを貼ったテーブル面が Z=0。原点 = ID0中心から (+37.5, +37.5) の点
+// X = 右, Y = 上(奥), Z = テーブルから上 (単位 mm)
+// G-code は「G54 ワーク原点 (テーブル座標)」+「合板高さ」の位置に描画する
 // タグ配置:
 //   下辺: ID0〜6 を X+ 方向に PITCH 間隔
 //   左辺: ID7, 8, 9 を ID0 の上 (Y+ 方向) に PITCH 間隔
@@ -46,8 +58,9 @@ const CFG = {
   BOARD_MM: [1820, 910],           // 合板サイズ
   HFOV_DEG: 70,                    // カメラ水平画角 (要キャリブレーション)
   CORNER_ROT: 0,                   // 角の並びがずれる場合に 0〜3
-  PATH_ORIGIN_MM: [0, 0],          // G-code原点の位置 (合板座標)
-  PATH_LIFT_MM: 0,                 // 経路を浮かせる量
+  TOOL_DIA_MM: 6,                  // 工具径 (6 / 12)
+  BOARD_Z_MM: 25,                  // テーブル(タグ面)から合板上面までの高さ
+  WORK_OFS_MM: [0, 0, 25],         // G54 ワーク原点 X, Y, Z (テーブル座標)。タグ位置の tx/ty とは別
   DRAW_Z_MAX: 0.5,                 // このZ以下を描画(切削中とみなす)
   HOLD_MS: 500,                    // タグを見失っても投影を保持する時間
   VIDEO_W: 1920, VIDEO_H: 1080,
@@ -78,7 +91,7 @@ G2 X1520 Y455 I20 J0
 G0 Z5`;
 
 // ===== URL引数 (指定があれば使用、なければデフォルト) =====
-// 例: ?size=60&pitch=330&tx=-37.5&ty=-37.5&board=1820x910&fov=70&rot=0&ox=0&oy=0&gcode=path.nc
+// 例: ?size=60&pitch=330&tx=-37.5&ty=-37.5&board=1820x910&fov=70&rot=0&tool=6&bz=25&wx=0&wy=0&wz=25&gcode=path.nc
 const ARGS = (() => {
   const q = new URLSearchParams(location.search);
   const given = [], errors = [];
@@ -94,8 +107,11 @@ const ARGS = (() => {
   numArg('ty',    'mm',  () => true, v => CFG.TAG0_CENTER_MM[1] = v);
   numArg('fov',   '°',   v => v > 10 && v < 170, v => CFG.HFOV_DEG = v);
   numArg('rot',   '',    v => [0, 1, 2, 3].includes(v), v => CFG.CORNER_ROT = v);
-  numArg('ox',    'mm',  () => true, v => CFG.PATH_ORIGIN_MM[0] = v);
-  numArg('oy',    'mm',  () => true, v => CFG.PATH_ORIGIN_MM[1] = v);
+  numArg('tool',  'mm',  v => v === 6 || v === 12, v => CFG.TOOL_DIA_MM = v);
+  numArg('bz',    'mm',  () => true, v => CFG.BOARD_Z_MM = v);
+  numArg('wx',    'mm',  () => true, v => CFG.WORK_OFS_MM[0] = v);
+  numArg('wy',    'mm',  () => true, v => CFG.WORK_OFS_MM[1] = v);
+  numArg('wz',    'mm',  () => true, v => CFG.WORK_OFS_MM[2] = v);
   if (q.has('board')) {
     const m = /^\s*(\d+\.?\d*)\s*[xX*×]\s*(\d+\.?\d*)\s*$/.exec(q.get('board'));
     if (m) { CFG.BOARD_MM = [+m[1], +m[2]]; given.push(`board = ${m[1]}×${m[2]}mm`); }
@@ -134,6 +150,29 @@ function addArgsLine(text, isErr) {
   const f = id => `ID${id}(${L[id][0]}, ${L[id][1]})`;
   addArgsLine(`[配置] 合板 ${CFG.BOARD_MM[0]}×${CFG.BOARD_MM[1]}  タグ ${CFG.TAG_SIZE_MM}mm  間隔 ${CFG.TAG_PITCH_MM}mm\n` +
               `  下辺: ${[0, 1, 2, 3, 4, 5, 6].map(f).join(' ')}\n  左辺: ${[7, 8, 9].map(f).join(' ')}`);
+})();
+
+// ===== 操作パネル (工具径 / 合板高さ / G54) =====
+(() => {
+  const sel = document.getElementById('selTool');
+  const inBZ = document.getElementById('inBZ');
+  const inWX = document.getElementById('inWX');
+  const inWY = document.getElementById('inWY');
+  sel.value = String(CFG.TOOL_DIA_MM);
+  inBZ.value = CFG.BOARD_Z_MM;
+  inWX.value = CFG.WORK_OFS_MM[0];
+  inWY.value = CFG.WORK_OFS_MM[1];
+  const inWZ = document.getElementById('inWZ');
+  inWZ.value = CFG.WORK_OFS_MM[2];
+  sel.addEventListener('change', () => CFG.TOOL_DIA_MM = parseFloat(sel.value));
+  const bindNum = (el, set) => el.addEventListener('input', () => {
+    const v = parseFloat(el.value);
+    if (Number.isFinite(v)) set(v);
+  });
+  bindNum(inBZ, v => CFG.BOARD_Z_MM = v);
+  bindNum(inWX, v => CFG.WORK_OFS_MM[0] = v);
+  bindNum(inWY, v => CFG.WORK_OFS_MM[1] = v);
+  bindNum(inWZ, v => CFG.WORK_OFS_MM[2] = v);
 })();
 
 // ===== 状態 =====
@@ -425,6 +464,40 @@ function drawPoly3(ctx, pts3, color, close) {
   ctx.stroke();
 }
 
+// 工具径の帯: 別キャンバスに不透明で描いてから半透明で重ねる(重なりが濃くならない)
+const bandCv = document.createElement('canvas');
+let bctx = null;
+function drawBands(segs3, dia, color) {
+  if (bandCv.width !== K.W || bandCv.height !== K.H) {
+    bandCv.width = K.W; bandCv.height = K.H;
+    bctx = bandCv.getContext('2d');
+  }
+  bctx.clearRect(0, 0, K.W, K.H);
+  bctx.strokeStyle = color;
+  bctx.lineCap = 'round';
+  const r = dia / 2;
+  for (const seg of segs3) {
+    for (let i = 1; i < seg.length; i++) {
+      const a = seg[i - 1], b = seg[i];
+      const pa = project(a), pb = project(b);
+      if (!pa || !pb) continue;
+      const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+      const nx = len > 1e-9 ? -dy / len : 0, ny = len > 1e-9 ? dx / len : 1;
+      const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+      // 進行方向に直交する ±r を投影して、その場所での画面上の帯幅を求める
+      const p1 = project([mx - nx * r, my - ny * r, a[2]]);
+      const p2 = project([mx + nx * r, my + ny * r, a[2]]);
+      if (!p1 || !p2) continue;
+      bctx.lineWidth = Math.max(1, Math.hypot(p2[0] - p1[0], p2[1] - p1[1]));
+      bctx.beginPath(); bctx.moveTo(pa[0], pa[1]); bctx.lineTo(pb[0], pb[1]); bctx.stroke();
+    }
+  }
+  vctx.save();
+  vctx.globalAlpha = 0.5;
+  vctx.drawImage(bandCv, 0, 0);
+  vctx.restore();
+}
+
 // ===== メインループ =====
 function loop() {
   requestAnimationFrame(loop);
@@ -466,26 +539,34 @@ function loop() {
     return;
   }
 
+  const [wx, wy, wz] = CFG.WORK_OFS_MM, bz = CFG.BOARD_Z_MM;
   ctx.lineWidth = lw;
   if (document.getElementById('chkBoard').checked) {
     const [W, H] = CFG.BOARD_MM;
-    drawPoly3(ctx, [[0, 0, 0], [W, 0, 0], [W, H, 0], [0, H, 0]], '#2ee6ff', true);
-  }
-  if (document.getElementById('chkAxes').checked) {
-    const L = 300;
-    drawArrow3(ctx, [0, 0, 0], [L, 0, 0], '#f33', 'X');
-    drawArrow3(ctx, [0, 0, 0], [0, L, 0], '#3f3', 'Y');
-    drawArrow3(ctx, [0, 0, 0], [0, 0, L], '#39f', 'Z');
+    drawPoly3(ctx, [[wx, wy, bz], [wx + W, wy, bz], [wx + W, wy + H, bz], [wx, wy + H, bz]], '#2ee6ff', true);
   }
 
-  const [ox, oy] = CFG.PATH_ORIGIN_MM;
-  ctx.strokeStyle = '#ff3df0';
-  for (const seg of gcodeSegs) {
-    drawPoly3(ctx, seg.map(pt => [ox + pt[0], oy + pt[1], CFG.PATH_LIFT_MM]), '#ff3df0', false);
+  // 経路: G54 (X, Y, Z) の位置に、工具径の帯 + 中心線
+  const segs3 = gcodeSegs.map(seg => seg.map(pt => [wx + pt[0], wy + pt[1], wz]));
+  drawBands(segs3, CFG.TOOL_DIA_MM, '#ff3df0');
+  ctx.lineWidth = Math.max(1.5, lw / 2);
+  for (const s of segs3) drawPoly3(ctx, s, '#ffffff', false);
+  ctx.lineWidth = lw;
+
+  if (document.getElementById('chkAxes').checked) {
+    // ワーク原点 (G54) の座標軸
+    const L = 200;
+    drawArrow3(ctx, [wx, wy, wz], [wx + L, wy, wz], '#f33', 'X');
+    drawArrow3(ctx, [wx, wy, wz], [wx, wy + L, wz], '#3f3', 'Y');
+    drawArrow3(ctx, [wx, wy, wz], [wx, wy, wz + L], '#39f', 'Z');
+    // テーブル原点 (タグ基準) は灰色の十字
+    drawPoly3(ctx, [[-40, 0, 0], [40, 0, 0]], '#bbb', false);
+    drawPoly3(ctx, [[0, -40, 0], [0, 40, 0]], '#bbb', false);
   }
 
   log(`使用タグ: ${pose.ids.join(', ')} (${pose.ids.length}枚, ${pose.mode})${held ? ' 保持中' : ''}\n` +
       `再投影誤差 ${Number.isFinite(pose.err) ? pose.err.toFixed(2) : '-'} px  |  経路 ${gcodeSegs.length} 本\n` +
+      `工具 φ${CFG.TOOL_DIA_MM}  |  合板高さ ${CFG.BOARD_Z_MM} mm  |  G54 X${CFG.WORK_OFS_MM[0]} Y${CFG.WORK_OFS_MM[1]} Z${CFG.WORK_OFS_MM[2]}\n` +
       `原点(カメラ基準) X ${pose.t[0].toFixed(0)} / Y ${pose.t[1].toFixed(0)} / Z ${pose.t[2].toFixed(0)} mm`);
 }
 
