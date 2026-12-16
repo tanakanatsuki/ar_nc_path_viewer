@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>36合板 AprilTag G-code投影 V2</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+#view{position:fixed;inset:0;width:100vw;height:100vh;object-fit:cover}
+#hud{position:fixed;top:8px;left:8px;right:8px;display:flex;flex-direction:column;gap:4px;pointer-events:none}
+#args,#status{background:rgba(0,0,0,.6);padding:6px 8px;font-size:13px;border-radius:6px;white-space:pre-wrap}
+#args{color:#ffd54a}
+#args .err{color:#ff6b6b}
+#panel{position:fixed;left:0;right:0;bottom:0;padding:8px 10px;background:rgba(0,0,0,.65);font-size:14px}
+#panel button,#panel label{margin-right:10px;white-space:nowrap}
+#panel .row{margin-top:6px}
+#panel .num{width:4.5em;font-size:14px}
+#panel select{font-size:14px}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="hud">
+  <div id="args"></div>
+  <div id="status">OpenCV.js 読込中...</div>
+</div>
+<div id="panel">
+  <button id="btnCam">カメラ開始</button>
+  <label>G-code: <input type="file" id="fileGcode" accept=".nc,.gcode,.tap,.txt"></label>
+  <label><input type="checkbox" id="chkAxes" checked> 座標軸</label>
+  <label><input type="checkbox" id="chkTags" checked> タグ枠</label>
+  <button id="btnBoard">合板: 表示中</button>
+  <div class="row">
+    <label>工具径 <select id="selTool"><option value="6">φ6</option><option value="12">φ12</option></select></label>
+    <label>G54 X <input id="inWX" class="num" type="number" step="1"></label>
+    <label>Y <input id="inWY" class="num" type="number" step="1"></label>
+    <label>Z <input id="inWZ" class="num" type="number" step="1"> mm</label>
+    <label>厚み <input id="inBT" class="num" type="number" step="1" min="1"> mm</label>
+    <label>FOV <input id="inFOV" class="num" type="number" step="0.5" min="10" max="170"> °</label>
+  </div>
+</div>
+<video id="video" playsinline muted style="display:none"></video>
+<canvas id="work" style="display:none"></canvas>
+
+<script>
+// ===== 36合板(1820×910)専用の配置 =====
+// テーブル座標: タグを貼ったテーブル面が Z=0。原点 = ID0中心から (+37.5, +37.5) の点
+// X = 右, Y = 上(奥), Z = テーブルから上 (単位 mm)
+// G54 (X, Y, Z) = G-code原点のテーブル座標 (素材上面の左下角を原点とする想定)
+// 合板は G54 を左下・上面とする直方体 (厚み BOARD_T_MM) で表示し、経路と一緒に動く
+// タグ配置:
+//   下辺: ID0〜6 を X+ 方向に PITCH 間隔
+//   左辺: ID7, 8, 9 を ID0 の上 (Y+ 方向) に PITCH 間隔
+//   上辺: ID10〜15 を ID9 の右 (X+ 方向) に PITCH 間隔 (ID1〜6 の真上)
+// タグ: 黒枠 60mm + 白余白 7.5mm = プレート 75mm。プレートの内側の辺が合板の辺に接する
+//   → ID0 の中心 = (-37.5, -37.5)
+const CFG = {
+  TAG_SIZE_MM: 60,                 // 黒枠サイズ
+  TAG_PITCH_MM: 330,               // タグ中心の間隔
+  TAG0_CENTER_MM: [-37.5, -37.5],  // ID0 中心の位置 (合板左下角が原点)
+  BOARD_MM: [1820, 910],           // 合板サイズ
+  HFOV_DEG: 70,                    // カメラ水平画角 (要キャリブレーション)
+  CORNER_ROT: 0,                   // 角の並びがずれる場合に 0〜3
+  TOOL_DIA_MM: 6,                  // 工具径 (6 / 12)
+  BOARD_T_MM: 12,                  // 合板の厚み
+  WORK_OFS_MM: [0, 0, 25],         // G54 ワーク原点 X, Y, Z。Z = タグ面から素材上面までの高さ (tx/ty とは別)
+  DRAW_Z_MAX: 0.5,                 // このZ以下を描画(切削中とみなす)
+  HOLD_MS: 500,                    // タグを見失っても投影を保持する時間
+  VIDEO_W: 1920, VIDEO_H: 1080,
+  TAG_LAYOUT: {}
+};
+
+const SAMPLE_GCODE = `G21 G90
+(合板の内側 50mm に外周)
+G0 X50 Y50
+G1 Z-1 F300
+G1 X1770 Y50
+G1 X1770 Y860
+G1 X50 Y860
+G1 X50 Y50
+G0 Z5
+(穴位置の例 φ40)
+G0 X300 Y455
+G1 Z-1
+G2 X300 Y455 I20 J0
+G0 Z5
+G0 X910 Y455
+G1 Z-1
+G2 X910 Y455 I20 J0
+G0 Z5
+G0 X1520 Y455
+G1 Z-1
+G2 X1520 Y455 I20 J0
+G0 Z5`;
+
+// ===== URL引数 (指定があれば使用、なければデフォルト) =====
+// 例: ?size=60&pitch=330&tx=-37.5&ty=-37.5&board=1820x910&fov=70&rot=0&tool=6&bt=12&wx=0&wy=0&wz=25&gcode=path.nc
+const ARGS = (() => {
+  const q = new URLSearchParams(location.search);
+  const given = [], errors = [];
+  const numArg = (key, label, check, apply) => {
+    if (!q.has(key)) return;
+    const v = parseFloat(q.get(key));
+    if (Number.isFinite(v) && check(v)) { apply(v); given.push(`${key} = ${v}${label}`); }
+    else errors.push(`${key} の値が不正: "${q.get(key)}"`);
+  };
+  numArg('size',  'mm',  v => v > 0, v => CFG.TAG_SIZE_MM = v);
+  numArg('pitch', 'mm',  v => v > 0, v => CFG.TAG_PITCH_MM = v);
+  numArg('tx',    'mm',  () => true, v => CFG.TAG0_CENTER_MM[0] = v);
+  numArg('ty',    'mm',  () => true, v => CFG.TAG0_CENTER_MM[1] = v);
+  numArg('fov',   '°',   v => v > 10 && v < 170, v => CFG.HFOV_DEG = v);
+  numArg('rot',   '',    v => [0, 1, 2, 3].includes(v), v => CFG.CORNER_ROT = v);
+  numArg('tool',  'mm',  v => v === 6 || v === 12, v => CFG.TOOL_DIA_MM = v);
+  numArg('bt',    'mm',  v => v > 0, v => CFG.BOARD_T_MM = v);
+  numArg('wx',    'mm',  () => true, v => CFG.WORK_OFS_MM[0] = v);
+  numArg('wy',    'mm',  () => true, v => CFG.WORK_OFS_MM[1] = v);
+  numArg('wz',    'mm',  () => true, v => CFG.WORK_OFS_MM[2] = v);
+  if (q.has('board')) {
+    const m = /^\s*(\d+\.?\d*)\s*[xX*×]\s*(\d+\.?\d*)\s*$/.exec(q.get('board'));
+    if (m) { CFG.BOARD_MM = [+m[1], +m[2]]; given.push(`board = ${m[1]}×${m[2]}mm`); }
+    else errors.push('board は 1820x910 形式で指定');
+  }
+  let gcode = null;
+  if (q.has('gcode')) {
+    let v = q.get('gcode').trim();
+    const gh = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/.exec(v);
+    if (gh) v = `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${gh[3]}`;
+    if (v) { gcode = v; given.push('gcode = ' + v); }
+  }
+  return { given, errors, gcode };
+})();
+
+function buildLayout() {
+  const [x0, y0] = CFG.TAG0_CENTER_MM, p = CFG.TAG_PITCH_MM, L = {};
+  for (let i = 0; i <= 6; i++) L[i] = [x0 + p * i, y0];      // 下辺 ID0〜6
+  for (let k = 1; k <= 3; k++) L[6 + k] = [x0, y0 + p * k];   // 左辺 ID7〜9
+  for (let k = 1; k <= 6; k++) L[9 + k] = [x0 + p * k, y0 + p * 3];   // 上辺 ID10〜15
+  CFG.TAG_LAYOUT = L;
+}
+buildLayout();
+
+// ===== 上部のデバッグ表示 =====
+const argsEl = document.getElementById('args');
+function addArgsLine(text, isErr) {
+  const d = document.createElement('div');
+  d.textContent = text;
+  if (isErr) d.className = 'err';
+  argsEl.appendChild(d);
+}
+(function renderArgs() {
+  addArgsLine(ARGS.given.length ? '[引数] ' + ARGS.given.join(' | ') : '[引数] 指定なし (すべてデフォルト)');
+  for (const e of ARGS.errors) addArgsLine('[引数エラー → デフォルト使用] ' + e, true);
+  const L = CFG.TAG_LAYOUT;
+  const f = id => `ID${id}(${L[id][0]}, ${L[id][1]})`;
+  addArgsLine(`[配置] 合板 ${CFG.BOARD_MM[0]}×${CFG.BOARD_MM[1]}  タグ ${CFG.TAG_SIZE_MM}mm  間隔 ${CFG.TAG_PITCH_MM}mm\n` +
+              `  下辺: ${[0, 1, 2, 3, 4, 5, 6].map(f).join(' ')}\n  左辺: ${[7, 8, 9].map(f).join(' ')}` +
+              `\n  上辺: ${[10, 11, 12, 13, 14, 15].map(f).join(' ')}`);
+})();
+
+// ===== 操作パネル (工具径 / G54 XYZ / 厚み / 合板表示) =====
+let showBoard = true;
+(() => {
+  const sel = document.getElementById('selTool');
+  const inBT = document.getElementById('inBT');
+  const inFOV = document.getElementById('inFOV');
+  inFOV.value = CFG.HFOV_DEG;
+  const btnBoard = document.getElementById('btnBoard');
+  const inWX = document.getElementById('inWX');
+  const inWY = document.getElementById('inWY');
+  sel.value = String(CFG.TOOL_DIA_MM);
+  inBT.value = CFG.BOARD_T_MM;
+  inWX.value = CFG.WORK_OFS_MM[0];
+  inWY.value = CFG.WORK_OFS_MM[1];
+  const inWZ = document.getElementById('inWZ');
+  inWZ.value = CFG.WORK_OFS_MM[2];
+  sel.addEventListener('change', () => CFG.TOOL_DIA_MM = parseFloat(sel.value));
+  const bindNum = (el, set) => el.addEventListener('input', () => {
+    const v = parseFloat(el.value);
+    if (Number.isFinite(v)) set(v);
+  });
+  bindNum(inBT, v => { if (v > 0) CFG.BOARD_T_MM = v; });
+  bindNum(inFOV, v => {
+    if (v > 10 && v < 170) {
+      CFG.HFOV_DEG = v;
+      if (K) setupK();   // カメラ起動中なら焦点距離をすぐ再計算
+    }
+  });
+  btnBoard.addEventListener('click', () => {
+    showBoard = !showBoard;
+    btnBoard.textContent = showBoard ? '合板: 表示中' : '合板: 非表示';
+  });
+  bindNum(inWX, v => CFG.WORK_OFS_MM[0] = v);
+  bindNum(inWY, v => CFG.WORK_OFS_MM[1] = v);
+  bindNum(inWZ, v => CFG.WORK_OFS_MM[2] = v);
+})();
+
+// ===== 状態 =====
+let cvReady = false, detector = null, K = null, pose = null;
+let gcodeSegs = [];
+let lastSeen = 0;
+const video = document.getElementById('video');
+const view = document.getElementById('view'), vctx = view.getContext('2d');
+const work = document.getElementById('work'), wctx = work.getContext('2d', { willReadFrequently: true });
+const statusEl = document.getElementById('status');
+const log = s => statusEl.textContent = s;
+
+// ===== OpenCV.js 初期化 =====
+function waitCv() {
+  const t = setInterval(() => {
+    if (window.cv && typeof cv.then === 'function' && !cv.getBuildInformation) {
+      clearInterval(t);
+      cv.then(c => { window.cv = c; setupCv(); });
+    } else if (window.cv && cv.getBuildInformation) {
+      clearInterval(t); setupCv();
+    }
+  }, 200);
+}
+function setupCv() {
+  try {
+    const dict = cv.getPredefinedDictionary(cv.DICT_APRILTAG_36h11);
+    const params = new cv.aruco_DetectorParameters();
+    const refine = new cv.aruco_RefineParameters(10, 3, true);
+    detector = new cv.aruco_ArucoDetector(dict, params, refine);
+    cvReady = true;
+    log('OpenCV OK。横向きにして「カメラ開始」を押してください');
+  } catch (e) {
+    log('ArUco API 初期化に失敗: ' + e.message);
+  }
+}
+
+// ===== カメラ =====
+// 画角 HFOV は「長辺方向」の画角として扱う。縦持ち(1080×1920)でも長辺基準で焦点距離を求める
+function setupK() {
+  const W = video.videoWidth, H = video.videoHeight;
+  view.width = W; view.height = H; work.width = W; work.height = H;
+  const f = Math.max(W, H) / (2 * Math.tan(CFG.HFOV_DEG * Math.PI / 360));
+  K = { fx: f, fy: f, cx: W / 2, cy: H / 2, W, H };
+}
+document.getElementById('btnCam').onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: CFG.VIDEO_W }, height: { ideal: CFG.VIDEO_H } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    setupK();
+    requestAnimationFrame(loop);
+  } catch (e) {
+    log('カメラ起動失敗: ' + e.message);
+  }
+};
+
+// ===== G-code 読込 =====
+function arcPts(x0, y0, x1, y1, I, J, cw) {
+  const cx = x0 + I, cy = y0 + J;
+  const r = Math.hypot(x0 - cx, y0 - cy);
+  const a0 = Math.atan2(y0 - cy, x0 - cx), a1 = Math.atan2(y1 - cy, x1 - cx);
+  const full = Math.hypot(x1 - x0, y1 - y0) < 1e-6;
+  let sweep;
+  if (cw) { sweep = a1 - a0; if (sweep >= 0) sweep -= 2 * Math.PI; if (full) sweep = -2 * Math.PI; }
+  else    { sweep = a1 - a0; if (sweep <= 0) sweep += 2 * Math.PI; if (full) sweep = 2 * Math.PI; }
+  const n = Math.max(8, Math.ceil(Math.abs(sweep) * r / 3));
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const a = a0 + sweep * i / n;
+    out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+  }
+  return out;
+}
+function parseGcode(text) {
+  const segs = [];
+  let cur = null, x = 0, y = 0, z = 0, mode = 0, absolute = true, units = 1;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/\([^)]*\)|;.*$/g, '').toUpperCase();
+    const w = {};
+    const re = /([A-Z])\s*([-+]?(?:\d+\.?\d*|\.\d+))/g;
+    let m;
+    while ((m = re.exec(line))) w[m[1]] = parseFloat(m[2]);
+    if (w.G !== undefined) {
+      const g = w.G;
+      if (g === 20) units = 25.4;
+      else if (g === 21) units = 1;
+      else if (g === 90) absolute = true;
+      else if (g === 91) absolute = false;
+      else if (g === 0 || g === 1 || g === 2 || g === 3) mode = g;
+    }
+    const nx = w.X === undefined ? x : (absolute ? w.X * units : x + w.X * units);
+    const ny = w.Y === undefined ? y : (absolute ? w.Y * units : y + w.Y * units);
+    const nz = w.Z === undefined ? z : (absolute ? w.Z * units : z + w.Z * units);
+    const pts = (mode === 2 || mode === 3)
+      ? arcPts(x, y, nx, ny, (w.I || 0) * units, (w.J || 0) * units, mode === 2)
+      : [[x, y], [nx, ny]];
+    if (mode !== 0 && nz <= CFG.DRAW_Z_MAX) {
+      if (!cur) { cur = [[x, y]]; segs.push(cur); }
+      for (const p of pts.slice(1)) cur.push(p);
+    } else {
+      cur = null;
+    }
+    x = nx; y = ny; z = nz;
+  }
+  return segs;
+}
+gcodeSegs = parseGcode(SAMPLE_GCODE);
+if (ARGS.gcode) {
+  (async () => {
+    try {
+      const r = await fetch(ARGS.gcode, { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      gcodeSegs = parseGcode(await r.text());
+      addArgsLine(`[G-code] 読込OK: ${gcodeSegs.length} 本 / 点 ${gcodeSegs.reduce((s, g) => s + g.length, 0)}`);
+    } catch (e) {
+      addArgsLine('[G-code] 読込失敗 → サンプル表示: ' + e.message, true);
+    }
+  })();
+}
+document.getElementById('fileGcode').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  gcodeSegs = parseGcode(await f.text());
+  addArgsLine(`[G-code] ファイル読込: ${f.name} / ${gcodeSegs.length} 本`);
+};
+
+// ===== 検出 =====
+function detect() {
+  const img = wctx.getImageData(0, 0, K.W, K.H);
+  const src = cv.matFromImageData(img);
+  const gray = new cv.Mat();
+  const corners = new cv.MatVector(), ids = new cv.Mat(), rejected = new cv.MatVector();
+  const out = [];
+  try {
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    detector.detectMarkers(gray, corners, ids, rejected);
+    const idArr = ids.data32S ? Array.from(ids.data32S) : [];
+    const n = Math.min(corners.size(), idArr.length);
+    for (let i = 0; i < n; i++) {
+      const m = corners.get(i);
+      const c = Float32Array.from(m.data32F);
+      m.delete();
+      out.push({ id: idArr[i], pts: [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]] });
+    }
+  } finally {
+    src.delete(); gray.delete(); corners.delete(); ids.delete(); rejected.delete();
+  }
+  return out;
+}
+function polyArea(p) {
+  let a = 0;
+  for (let i = 0; i < p.length; i++) {
+    const q = p[(i + 1) % p.length];
+    a += p[i][0] * q[1] - q[0] * p[i][1];
+  }
+  return Math.abs(a) / 2;
+}
+
+// タグの4隅 (タグ中心基準の [x, y]) : 検出順 TL, TR, BR, BL に対応
+function tagBase() {
+  const h = CFG.TAG_SIZE_MM / 2;
+  const base = [[-h, h], [h, h], [h, -h], [-h, -h]];
+  return [0, 1, 2, 3].map(i => base[(i + CFG.CORNER_ROT) % 4]);
+}
+// タグの4隅の合板座標
+function tagObjPts(id) {
+  const [cx, cy] = CFG.TAG_LAYOUT[id];
+  return tagBase().map(b => [cx + b[0], cy + b[1], 0]);
+}
+function camMats() {
+  return {
+    KM: cv.matFromArray(3, 3, cv.CV_64F, [K.fx, 0, K.cx, 0, K.fy, K.cy, 0, 0, 1]),
+    D: cv.Mat.zeros(4, 1, cv.CV_64F)
+  };
+}
+
+// ===== 姿勢推定 =====
+// タグ1枚: IPPE_SQUARE で 合板→カメラ の姿勢
+function tagPose(d) {
+  const obj = tagBase().map(b => [b[0], b[1], 0]);
+  const objM = cv.matFromArray(4, 3, cv.CV_64F, obj.flat());
+  const imgM = cv.matFromArray(4, 2, cv.CV_64F, d.pts.flat());
+  const { KM, D } = camMats();
+  const rvec = new cv.Mat(), tvec = new cv.Mat(), Rm = new cv.Mat();
+  let R, t, rv;
+  try {
+    cv.solvePnP(objM, imgM, KM, D, rvec, tvec, false, cv.SOLVEPNP_IPPE_SQUARE);
+    cv.Rodrigues(rvec, Rm);
+    R = Array.from(Rm.data64F); t = Array.from(tvec.data64F); rv = Array.from(rvec.data64F);
+  } finally {
+    [objM, imgM, KM, D, rvec, tvec, Rm].forEach(m => m.delete());
+  }
+  // タグ座標は合板座標と軸が平行なので、並進だけ補正: t_board = t - R*c
+  const [cx, cy] = CFG.TAG_LAYOUT[d.id];
+  const tw = [
+    t[0] - (R[0] * cx + R[1] * cy),
+    t[1] - (R[3] * cx + R[4] * cy),
+    t[2] - (R[6] * cx + R[7] * cy)
+  ];
+  return { R, t: tw, rvec: rv };
+}
+
+// 見えている全タグの隅を使って姿勢を最適化 (基線が長くなり精度が上がる)
+function estimatePose(dets) {
+  const known = dets.filter(d => CFG.TAG_LAYOUT[d.id]);
+  if (!known.length) return null;
+  known.sort((a, b) => polyArea(b.pts) - polyArea(a.pts));
+  const init = tagPose(known[0]);
+  init.mode = '単タグ';
+  init.err = reprojErr(init, known);
+  if (known.length === 1) return finish(init, known);
+
+  const obj = [], img = [];
+  for (const d of known) { obj.push(...tagObjPts(d.id)); img.push(...d.pts); }
+  const N = obj.length;
+  const objM = cv.matFromArray(N, 3, cv.CV_64F, obj.flat());
+  const imgM = cv.matFromArray(N, 2, cv.CV_64F, img.flat());
+  const { KM, D } = camMats();
+  const rvec = cv.matFromArray(3, 1, cv.CV_64F, init.rvec);
+  const tvec = cv.matFromArray(3, 1, cv.CV_64F, init.t);
+  const Rm = new cv.Mat();
+  let multi = null;
+  try {
+    cv.solvePnP(objM, imgM, KM, D, rvec, tvec, true, cv.SOLVEPNP_ITERATIVE);
+    cv.Rodrigues(rvec, Rm);
+    multi = { R: Array.from(Rm.data64F), t: Array.from(tvec.data64F), rvec: Array.from(rvec.data64F), mode: '複数タグ' };
+    multi.err = reprojErr(multi, known);
+  } catch (e) {
+    console.warn('multi-tag solvePnP failed', e);
+  } finally {
+    [objM, imgM, KM, D, rvec, tvec, Rm].forEach(m => m.delete());
+  }
+  // 複数タグの結果が単タグより悪ければ単タグを採用
+  const best = (multi && Number.isFinite(multi.err) && multi.err <= init.err) ? multi : init;
+  return finish(best, known);
+}
+function finish(p, known) {
+  p.ids = known.map(d => d.id);
+  // タグごとの再投影誤差 (大きい順)。位置がずれているタグの特定用
+  p.tagErr = known.map(d => ({ id: d.id, e: reprojErr(p, [d]) })).sort((a, b) => b.e - a.e);
+  return p;
+}
+
+// ===== 投影 =====
+function projectWith(ps, P) {
+  const R = ps.R, t = ps.t;
+  const X = R[0] * P[0] + R[1] * P[1] + R[2] * P[2] + t[0];
+  const Y = R[3] * P[0] + R[4] * P[1] + R[5] * P[2] + t[1];
+  const Z = R[6] * P[0] + R[7] * P[1] + R[8] * P[2] + t[2];
+  if (Z <= 1) return null;
+  return [K.fx * X / Z + K.cx, K.fy * Y / Z + K.cy];
+}
+const project = P => projectWith(pose, P);
+function reprojErr(ps, dets) {
+  let s = 0, n = 0;
+  for (const d of dets) {
+    const obj = tagObjPts(d.id);
+    for (let i = 0; i < 4; i++) {
+      const q = projectWith(ps, obj[i]);
+      if (!q) return Infinity;
+      s += Math.hypot(q[0] - d.pts[i][0], q[1] - d.pts[i][1]); n++;
+    }
+  }
+  return n ? s / n : Infinity;
+}
+
+function drawArrow3(ctx, a, b, color, label) {
+  const p = project(a), q = project(b);
+  if (!p || !q) return;
+  const ang = Math.atan2(q[1] - p[1], q[0] - p[0]);
+  const head = Math.max(18, ctx.lineWidth * 5);
+  ctx.strokeStyle = color; ctx.fillStyle = color;
+  ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(q[0], q[1]);
+  ctx.lineTo(q[0] - head * Math.cos(ang - Math.PI / 6), q[1] - head * Math.sin(ang - Math.PI / 6));
+  ctx.lineTo(q[0] - head * Math.cos(ang + Math.PI / 6), q[1] - head * Math.sin(ang + Math.PI / 6));
+  ctx.closePath(); ctx.fill();
+  ctx.font = `bold ${Math.round(ctx.canvas.width / 28)}px sans-serif`;
+  ctx.fillText(label, q[0] + 10, q[1] - 10);
+}
+function drawPoly3(ctx, pts3, color, close) {
+  ctx.strokeStyle = color;
+  ctx.beginPath();
+  let moved = false;
+  for (const P of pts3) {
+    const q = project(P);
+    if (!q) { moved = false; continue; }
+    if (!moved) { ctx.moveTo(q[0], q[1]); moved = true; } else ctx.lineTo(q[0], q[1]);
+  }
+  if (close) ctx.closePath();
+  ctx.stroke();
+}
+
+// 工具径の帯: 別キャンバスに不透明で描いてから半透明で重ねる(重なりが濃くならない)
+const DISC = Array.from({ length: 16 }, (_, k) => [Math.cos(k * Math.PI / 8), Math.sin(k * Math.PI / 8)]);
+const bandCv = document.createElement('canvas');
+let bctx = null;
+function drawBands(segs3, dia, color) {
+  if (bandCv.width !== K.W || bandCv.height !== K.H) {
+    bandCv.width = K.W; bandCv.height = K.H;
+    bctx = bandCv.getContext('2d');
+  }
+  bctx.clearRect(0, 0, K.W, K.H);
+  bctx.fillStyle = color;
+  const r = dia / 2;
+  // 3D上で工具幅の形を作ってから投影する(遠近で太さが正しく変わる)
+  //  - 各線分: 幅 2r の長方形
+  //  - 各頂点: 半径 r の円 (つなぎ目と端を丸くする)
+  const fillProjected = pts3 => {
+    const q = pts3.map(p => project(p));
+    if (!q.every(Boolean)) return;
+    bctx.beginPath();
+    q.forEach((p, i) => i ? bctx.lineTo(p[0], p[1]) : bctx.moveTo(p[0], p[1]));
+    bctx.closePath();
+    bctx.fill();
+  };
+  for (const seg of segs3) {
+    for (let i = 0; i < seg.length; i++) {
+      const v = seg[i];
+      fillProjected(DISC.map(([c, s]) => [v[0] + r * c, v[1] + r * s, v[2]]));
+      if (i === 0) continue;
+      const a = seg[i - 1], b = v;
+      const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+      if (len < 1e-9) continue;
+      const nx = -dy / len * r, ny = dx / len * r;
+      fillProjected([
+        [a[0] - nx, a[1] - ny, a[2]],
+        [b[0] - nx, b[1] - ny, b[2]],
+        [b[0] + nx, b[1] + ny, b[2]],
+        [a[0] + nx, a[1] + ny, a[2]]
+      ]);
+    }
+  }
+  vctx.save();
+  vctx.globalAlpha = 0.5;
+  vctx.drawImage(bandCv, 0, 0);
+  vctx.restore();
+}
+
+// 合板の直方体: 上面 = G54 Z (素材上面)、下面 = 上面 - 厚み。左下角 = G54 X, Y
+function drawBoardCube(ctx, x0, y0, zt, lw) {
+  const [W, H] = CFG.BOARD_MM, zb = zt - CFG.BOARD_T_MM;
+  const top = [[x0, y0, zt], [x0 + W, y0, zt], [x0 + W, y0 + H, zt], [x0, y0 + H, zt]];
+  const bot = top.map(p => [p[0], p[1], zb]);
+  // 上面を薄く塗る
+  const q = top.map(p => project(p));
+  if (q.every(Boolean)) {
+    ctx.save();
+    ctx.globalAlpha = 0.15; ctx.fillStyle = '#2ee6ff';
+    ctx.beginPath();
+    q.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  // 下面と縦の辺は細く暗めに、上面の辺は太く
+  ctx.lineWidth = Math.max(1.5, lw / 2);
+  drawPoly3(ctx, bot, '#1a8fa0', true);
+  for (let i = 0; i < 4; i++) drawPoly3(ctx, [top[i], bot[i]], '#1a8fa0', false);
+  ctx.lineWidth = lw;
+  drawPoly3(ctx, top, '#2ee6ff', true);
+}
+
+// ===== メインループ =====
+function loop() {
+  requestAnimationFrame(loop);
+  if (!K || video.readyState < 2) return;
+  if (video.videoWidth !== K.W || video.videoHeight !== K.H) setupK();   // 縦横の切替に追従
+
+  vctx.drawImage(video, 0, 0, K.W, K.H);
+  if (!cvReady) { log('映像のみ表示中(OpenCV未準備)'); return; }
+
+  wctx.drawImage(video, 0, 0, K.W, K.H);
+  let dets = [];
+  try { dets = detect(); } catch (e) { console.error(e); }
+
+  const now = performance.now();
+  let p = null;
+  try { p = estimatePose(dets); } catch (e) { console.error(e); }
+  if (p) { pose = p; lastSeen = now; }
+  else if (now - lastSeen > CFG.HOLD_MS) pose = null;
+  const held = !p && pose !== null;
+
+  const ctx = vctx;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const lw = Math.max(3, K.W / 400);
+
+  if (document.getElementById('chkTags').checked) {
+    ctx.lineWidth = lw; ctx.font = `bold ${Math.round(K.W / 50)}px sans-serif`;
+    for (const d of dets) {
+      const ok = !!CFG.TAG_LAYOUT[d.id];
+      ctx.strokeStyle = ok ? '#0f0' : '#f80';
+      ctx.beginPath();
+      d.pts.forEach((pt, i) => i ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]));
+      ctx.closePath(); ctx.stroke();
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.fillText('ID ' + d.id + (ok ? '' : ' (対象外)'), d.pts[0][0], d.pts[0][1] - 8);
+    }
+  }
+
+  if (!pose) {
+    log(`タグ未検出 (検出 ${dets.length} 枚)`);
+    return;
+  }
+
+  const [wx, wy, wz] = CFG.WORK_OFS_MM;
+  ctx.lineWidth = lw;
+  if (showBoard) drawBoardCube(ctx, wx, wy, wz, lw);
+
+  // 経路: G54 (X, Y, Z) の位置に、工具径の帯 + 中心線
+  const segs3 = gcodeSegs.map(seg => seg.map(pt => [wx + pt[0], wy + pt[1], wz]));
+  drawBands(segs3, CFG.TOOL_DIA_MM, '#ff3df0');
+  ctx.lineWidth = Math.max(1.5, lw / 2);
+  for (const s of segs3) drawPoly3(ctx, s, '#ffffff', false);
+  ctx.lineWidth = lw;
+
+  if (document.getElementById('chkAxes').checked) {
+    // ワーク原点 (G54) の座標軸
+    const L = 200;
+    drawArrow3(ctx, [wx, wy, wz], [wx + L, wy, wz], '#f33', 'X');
+    drawArrow3(ctx, [wx, wy, wz], [wx, wy + L, wz], '#3f3', 'Y');
+    drawArrow3(ctx, [wx, wy, wz], [wx, wy, wz + L], '#39f', 'Z');
+    // テーブル原点 (タグ基準) は灰色の十字
+    drawPoly3(ctx, [[-40, 0, 0], [40, 0, 0]], '#bbb', false);
+    drawPoly3(ctx, [[0, -40, 0], [0, 40, 0]], '#bbb', false);
+  }
+
+  log(`使用タグ: ${pose.ids.join(', ')} (${pose.ids.length}枚, ${pose.mode})${held ? ' 保持中' : ''}\n` +
+      `再投影誤差 ${Number.isFinite(pose.err) ? pose.err.toFixed(2) : '-'} px  |  経路 ${gcodeSegs.length} 本\n` +
+      `工具 φ${CFG.TOOL_DIA_MM}  |  G54 X${CFG.WORK_OFS_MM[0]} Y${CFG.WORK_OFS_MM[1]} Z${CFG.WORK_OFS_MM[2]}  |  合板厚み ${CFG.BOARD_T_MM} mm\n` +
+      `タグ別誤差: ${(pose.tagErr || []).slice(0, 4).map(t => `ID${t.id} ${t.e.toFixed(1)}`).join(' / ')} px\n` +
+      `画角 ${CFG.HFOV_DEG}° (長辺)  映像 ${K.W}×${K.H}  f=${K.fx.toFixed(0)}px\n` +
+      `原点(カメラ基準) X ${pose.t[0].toFixed(0)} / Y ${pose.t[1].toFixed(0)} / Z ${pose.t[2].toFixed(0)} mm`);
+}
+
+window.addEventListener('load', waitCv);
+</script>
+<script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js/dist/opencv.js"></script>
+</body>
+</html>
